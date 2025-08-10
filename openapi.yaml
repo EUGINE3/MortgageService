@@ -1,0 +1,25 @@
+openapi: 3.0.3
+info:
+  title: Mortgage Applications API
+  version: 0.1.0
+paths:
+  /api/v1/applications:
+    post:
+      summary: Create application
+      requestBody:
+        required: true
+      responses:
+        '201':
+          description: Created
+  /api/v1/applications/{id}:
+    get:
+      summary: Get application by id
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
