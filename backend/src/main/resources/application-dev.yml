@@ -1,0 +1,54 @@
+# Development profile configuration
+spring:
+  datasource:
+    url: jdbc:postgresql://localhost:5432/mortgage
+    username: mortgage
+    password: mortgage
+  
+  jpa:
+    show-sql: true
+    properties:
+      hibernate:
+        format_sql: true
+        use_sql_comments: true
+  
+  kafka:
+    bootstrap-servers: localhost:9092
+  
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          # For development, we can use a mock JWT configuration
+          issuer-uri: http://localhost:8080/auth/realms/mortgage
+          jwk-set-uri: http://localhost:8080/auth/realms/mortgage/protocol/openid-connect/certs
+
+# Logging for development
+logging:
+  level:
+    com.example.mortgage: DEBUG
+    org.springframework.security: DEBUG
+    org.springframework.kafka: INFO
+    org.hibernate.SQL: DEBUG
+    org.hibernate.type.descriptor.sql.BasicBinder: TRACE
+  pattern:
+    console: "%clr(%d{yyyy-MM-dd HH:mm:ss.SSS}){faint} %clr([%thread]){blue} %clr(%-5level){cyan} %clr([%X{traceId:-},%X{spanId:-}]){yellow} %clr(%logger{36}){magenta} - %msg%n"
+
+# Development specific settings
+management:
+  endpoints:
+    web:
+      exposure:
+        include: "*"
+  endpoint:
+    health:
+      show-details: always
+
+# CORS for development
+app:
+  security:
+    cors:
+      allowed-origins: "http://localhost:3000,http://localhost:8080,http://localhost:4200"
+      allowed-methods: "GET,POST,PUT,PATCH,DELETE,OPTIONS"
+      allowed-headers: "*"
+      allow-credentials: true
