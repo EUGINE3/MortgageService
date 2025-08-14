@@ -1,15 +1,21 @@
 package com.example.mortgage.shared.event;
 
 import com.example.mortgage.applications.domain.ApplicationEntity;
-import com.example.mortgage.shared.event.ApplicationEvent;
-import com.example.mortgage.shared.event.EventType;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.tracing.Tracer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.support.KafkaHeaders;
 import org.springframework.kafka.support.SendResult;
+import org.springframework.messaging.Message;
+import org.springframework.messaging.support.MessageBuilder;
+import org.springframework.retry.annotation.Backoff;
+import org.springframework.retry.annotation.Retryable;
 import org.springframework.stereotype.Service;
 
 import java.time.OffsetDateTime;
@@ -26,13 +32,26 @@ public class EventPublishingService {
 
     private final KafkaTemplate<String, String> kafkaTemplate;
     private final ObjectMapper objectMapper;
+    private final Tracer tracer;
+
+    @Autowired(required = false)
+    private FallbackEventPublisher fallbackEventPublisher;
 
     @Value("${app.kafka.topic.loan-applications:loan.applications}")
     private String loanApplicationsTopic;
 
-    public EventPublishingService(KafkaTemplate<String, String> kafkaTemplate, ObjectMapper objectMapper) {
+    @Value("${app.messaging.fallback.queue:loan.applications.queue}")
+    private String fallbackQueueName;
+
+    @Value("${app.messaging.fallback.enabled:false}")
+    private boolean fallbackEnabled;
+
+    public EventPublishingService(KafkaTemplate<String, String> kafkaTemplate,
+            ObjectMapper objectMapper,
+            Tracer tracer) {
         this.kafkaTemplate = kafkaTemplate;
         this.objectMapper = objectMapper;
+        this.tracer = tracer;
     }
 
     /**
@@ -56,30 +75,73 @@ public class EventPublishingService {
         publishEvent(application, EventType.DELETED);
     }
 
+    @Retryable(value = { Exception.class }, maxAttempts = 3, backoff = @Backoff(delay = 1000, multiplier = 2))
     private void publishEvent(ApplicationEntity application, EventType eventType) {
+        ApplicationEvent event = createEvent(application, eventType);
+
+        // Add tracing context
+        var span = tracer.nextSpan()
+                .name("event-publishing")
+                .tag("event.type", eventType.toString())
+                .tag("application.id", application.getId().toString())
+                .start();
+
         try {
-            ApplicationEvent event = createEvent(application, eventType);
-            String eventJson = objectMapper.writeValueAsString(event);
-            String key = application.getId().toString();
+            publishToKafka(event, application.getId().toString());
+        } catch (Exception e) {
+            span.tag("error", e.getMessage());
+            logger.error("Failed to publish {} event for application: {} to Kafka",
+                    eventType, application.getId(), e);
 
-            CompletableFuture<SendResult<String, String>> future = kafkaTemplate.send(loanApplicationsTopic, key,
-                    eventJson);
-
-            future.whenComplete((result, ex) -> {
-                if (ex == null) {
-                    logger.info("Published {} event for application: {} to topic: {} with offset: {}",
-                            eventType, application.getId(), loanApplicationsTopic,
-                            result.getRecordMetadata().offset());
-                } else {
-                    logger.error("Failed to publish {} event for application: {} to topic: {}",
-                            eventType, application.getId(), loanApplicationsTopic, ex);
-                    // TODO: Implement fallback to ActiveMQ or retry mechanism
+            // Try fallback if enabled
+            if (fallbackEnabled && fallbackEventPublisher != null) {
+                try {
+                    fallbackEventPublisher.publishEvent(event, fallbackQueueName);
+                    span.tag("fallback", "success");
+                } catch (Exception fallbackEx) {
+                    span.tag("fallback", "failed");
+                    logger.error("Fallback publishing also failed for application: {}",
+                            application.getId(), fallbackEx);
+                    throw new RuntimeException("Both Kafka and fallback publishing failed", fallbackEx);
                 }
-            });
-
-        } catch (JsonProcessingException e) {
-            logger.error("Failed to serialize event for application: {}", application.getId(), e);
+            } else {
+                throw new RuntimeException("Kafka publishing failed", e);
+            }
+        } finally {
+            span.end();
         }
+    }
+
+    private void publishToKafka(ApplicationEvent event, String key) throws JsonProcessingException {
+        String eventJson = objectMapper.writeValueAsString(event);
+
+        // Create message with headers for tracing
+        Message<String> message = MessageBuilder
+                .withPayload(eventJson)
+                .setHeader(KafkaHeaders.TOPIC, loanApplicationsTopic)
+                .setHeader(KafkaHeaders.KEY, key)
+                .setHeader("traceId", event.getTraceId())
+                .setHeader("eventId", event.getEventId().toString())
+                .setHeader("eventType", event.getEventType().toString())
+                .build();
+
+        CompletableFuture<SendResult<String, String>> future = kafkaTemplate.send(message);
+
+        future.whenComplete((result, ex) -> {
+            if (ex == null) {
+                logger.info("Published {} event for application: {} to topic: {} with offset: {}",
+                        event.getEventType(), event.getApplicationId(), loanApplicationsTopic,
+                        result.getRecordMetadata().offset());
+
+                // Add to MDC for structured logging
+                MDC.put("kafka.topic", loanApplicationsTopic);
+                MDC.put("kafka.offset", String.valueOf(result.getRecordMetadata().offset()));
+                MDC.put("kafka.partition", String.valueOf(result.getRecordMetadata().partition()));
+            } else {
+                logger.error("Kafka publishing failed for application: {}", event.getApplicationId(), ex);
+                throw new RuntimeException("Kafka publishing failed", ex);
+            }
+        }).join(); // Wait for completion to handle errors synchronously
     }
 
     private ApplicationEvent createEvent(ApplicationEntity application, EventType eventType) {
