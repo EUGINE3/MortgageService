@@ -1,6 +1,8 @@
 package com.example.mortgage.users.domain;
 
 import com.example.mortgage.shared.common.enums.UserRole;
+import com.example.mortgage.applications.domain.ApplicationEntity;
+import com.example.mortgage.decisions.domain.DecisionEntity;
 import jakarta.persistence.*;
 import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
